@@ -59,7 +59,7 @@ class CartController extends Controller
     public function update(Request $request, $id)
     {
         $validator = Validator::make($request->all(), [
-            'quantity' => 'required|numeric|between:1,5'
+            'quantity' => 'required|integer|between:1,5'
         ]);
 
         if ($validator->fails()) {
@@ -67,7 +67,7 @@ class CartController extends Controller
             return response()->json(['success' => false], 400);
         }
 
-        if ($request->quantity > $request->productQuantity) {
+        if ($request->quantity > Cart::get($id)->model->quantity) {
             session()->flash('errors', collect(['We currently do not have enough items in stock.']));
             return response()->json(['success' => false], 400);
         }

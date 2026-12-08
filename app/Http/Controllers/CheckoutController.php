@@ -6,7 +6,10 @@ use App\Order;
 use App\Product;
 use App\OrderProduct;
 use App\Mail\OrderPlaced;
+use App\Exceptions\OutOfStockException;
+use App\Exceptions\PaymentFailedException;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Mail;
 use App\Http\Requests\CheckoutRequest;
 use Gloudemans\Shoppingcart\Facades\Cart;
@@ -61,43 +64,39 @@ class CheckoutController extends Controller
      */
     public function store(CheckoutRequest $request)
     {
-        // Check race condition when there are less items available to purchase
-        if ($this->productsAreNoLongerAvailable()) {
-            return back()->withErrors('Sorry! One of the items in your cart is no longer avialble.');
-        }
-
         $contents = Cart::content()->map(function ($item) {
             return $item->model->slug.', '.$item->qty;
         })->values()->toJson();
 
         try {
-            $charge = Stripe::charges()->create([
-                'amount' => getNumbers()->get('newTotal') / 100,
-                'currency' => 'CAD',
-                'source' => $request->stripeToken,
-                'description' => 'Order',
-                'receipt_email' => $request->email,
-                'metadata' => [
-                    'contents' => $contents,
-                    'quantity' => Cart::instance('default')->count(),
-                    'discount' => collect(session()->get('coupon'))->toJson(),
-                ],
-            ]);
+            // Le paiement vient en dernier : s'il échoue, la commande et le stock sont annulés.
+            $order = DB::transaction(function () use ($request, $contents) {
+                $this->decreaseQuantities();
+                $order = $this->addToOrdersTables($request, null);
 
-            $order = $this->addToOrdersTables($request, null);
-            Mail::send(new OrderPlaced($order));
+                Stripe::charges()->create([
+                    'amount' => getNumbers()->get('newTotal') / 100,
+                    'currency' => 'CAD',
+                    'source' => $request->stripeToken,
+                    'description' => 'Order',
+                    'receipt_email' => $request->email,
+                    'metadata' => [
+                        'contents' => $contents,
+                        'quantity' => Cart::instance('default')->count(),
+                        'discount' => collect(session()->get('coupon'))->toJson(),
+                    ],
+                ]);
 
-            // decrease the quantities of all the products in the cart
-            $this->decreaseQuantities();
-
-            Cart::instance('default')->destroy();
-            session()->forget('coupon');
-
-            return redirect()->route('confirmation.index')->with('success_message', 'Thank you! Your payment has been successfully accepted!');
+                return $order;
+            });
+        } catch (OutOfStockException $e) {
+            return back()->withErrors($e->getMessage());
         } catch (CardErrorException $e) {
             $this->addToOrdersTables($request, $e->getMessage());
             return back()->withErrors('Error! ' . $e->getMessage());
         }
+
+        return $this->completeOrder($order);
     }
 
     /**
@@ -108,11 +107,6 @@ class CheckoutController extends Controller
      */
     public function paypalCheckout(Request $request)
     {
-        // Check race condition when there are less items available to purchase
-        if ($this->productsAreNoLongerAvailable()) {
-            return back()->withErrors('Sorry! One of the items in your cart is no longer avialble.');
-        }
-
         $gateway = new \Braintree\Gateway([
             'environment' => config('services.braintree.environment'),
             'merchantId' => config('services.braintree.merchantId'),
@@ -122,41 +116,58 @@ class CheckoutController extends Controller
 
         $nonce = $request->payment_method_nonce;
 
-        $result = $gateway->transaction()->sale([
-            'amount' => round(getNumbers()->get('newTotal') / 100, 2),
-            'paymentMethodNonce' => $nonce,
-            'options' => [
-                'submitForSettlement' => true
-            ]
+        try {
+            $result = null;
+            $order = DB::transaction(function () use ($gateway, $nonce, &$result) {
+                $this->decreaseQuantities();
+                $order = $this->addToOrdersTablesPaypal(null, null, null);
+
+                $result = $gateway->transaction()->sale([
+                    'amount' => round(getNumbers()->get('newTotal') / 100, 2),
+                    'paymentMethodNonce' => $nonce,
+                    'options' => [
+                        'submitForSettlement' => true
+                    ]
+                ]);
+
+                if (! $result->success) {
+                    throw new PaymentFailedException($result->message);
+                }
+
+                return $order;
+            });
+        } catch (OutOfStockException $e) {
+            return back()->withErrors($e->getMessage());
+        } catch (PaymentFailedException $e) {
+            $this->addToOrdersTablesPaypal(null, null, $e->getMessage());
+            return back()->withErrors('An error occurred with the message: '.$e->getMessage());
+        }
+
+        // Hors transaction : le paiement est fait, la commande ne doit plus pouvoir être annulée.
+        $paypal = $result->transaction->paypal;
+        $order->update([
+            'billing_email' => $paypal['payerEmail'],
+            'billing_name' => $paypal['payerFirstName'].' '.$paypal['payerLastName'],
         ]);
 
-        $transaction = $result->transaction;
+        return $this->completeOrder($order);
+    }
 
-        if ($result->success) {
-            $order = $this->addToOrdersTablesPaypal(
-                $transaction->paypal['payerEmail'],
-                $transaction->paypal['payerFirstName'].' '.$transaction->paypal['payerLastName'],
-                null
-            );
+    protected function completeOrder(Order $order)
+    {
+        $productIds = Cart::content()->pluck('id');
+        Cart::instance('default')->destroy();
+        session()->forget('coupon');
 
+        // Le client a payé : un email ou un index de recherche en échec ne doit pas afficher une erreur.
+        try {
             Mail::send(new OrderPlaced($order));
-
-            // decrease the quantities of all the products in the cart
-            $this->decreaseQuantities();
-
-            Cart::instance('default')->destroy();
-            session()->forget('coupon');
-
-            return redirect()->route('confirmation.index')->with('success_message', 'Thank you! Your payment has been successfully accepted!');
-        } else {
-            $order = $this->addToOrdersTablesPaypal(
-                $transaction->paypal['payerEmail'],
-                $transaction->paypal['payerFirstName'].' '.$transaction->paypal['payerLastName'],
-                $result->message
-            );
-
-            return back()->withErrors('An error occurred with the message: '.$result->message);
+            Product::whereKey($productIds)->get()->searchable();
+        } catch (\Exception $e) {
+            report($e);
         }
+
+        return redirect()->route('confirmation.index')->with('success_message', 'Thank you! Your payment has been successfully accepted!');
     }
 
     protected function addToOrdersTables($request, $error)
@@ -222,22 +233,14 @@ class CheckoutController extends Controller
 
     protected function decreaseQuantities()
     {
-        foreach (Cart::content() as $item) {
-            $product = Product::find($item->model->id);
+        foreach (Cart::content()->sortBy('id') as $item) {
+            $updated = Product::whereKey($item->id)
+                ->where('quantity', '>=', $item->qty)
+                ->decrement('quantity', $item->qty);
 
-            $product->update(['quantity' => $product->quantity - $item->qty]);
-        }
-    }
-
-    protected function productsAreNoLongerAvailable()
-    {
-        foreach (Cart::content() as $item) {
-            $product = Product::find($item->model->id);
-            if ($product->quantity < $item->qty) {
-                return true;
+            if (! $updated) {
+                throw new OutOfStockException('Sorry! One of the items in your cart is no longer available.');
             }
         }
-
-        return false;
     }
 }

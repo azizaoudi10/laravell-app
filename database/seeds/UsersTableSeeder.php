@@ -13,6 +13,10 @@ class UsersTableSeeder extends Seeder
      */
     public function run()
     {
+        if (! config('voyager.adminPassword')) {
+            throw new RuntimeException('Définir ADMIN_PASSWORD dans .env avant l\'installation.');
+        }
+
         if (User::count() == 0) {
             $role = Role::where('name', 'admin')->firstOrFail();
 
