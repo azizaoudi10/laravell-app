@@ -48,3 +48,7 @@ vendor/bin/phpunit
 ## Crédits
 
 Projet d'origine : [drehimself/laravel-ecommerce-example](https://github.com/drehimself/laravel-ecommerce-example). Présentation d'origine : `docs/README-original.md`.
+
+## Licence
+
+Les modifications apportées dans ce dépôt sont sous licence MIT. Le code d'origine a été publié sans fichier de licence : il reste la propriété de son auteur. Voir `LICENSE`.
